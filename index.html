@@ -1189,7 +1189,7 @@ function revisarVerificacionCorreo() {
     document.getElementById('otp-paso-2').classList.add('oculto');
     document.getElementById('otp-ok').classList.add('oculto');
     const btnOtp = document.getElementById('btn-enviar-otp');
-    btnOtp.disabled = false; btnOtp.textContent = 'Enviar enlace de verificación';
+    btnOtp.disabled = false; btnOtp.textContent = 'Enviar código de verificación';
     actualizarBotonEnvio();
     mostrarToast('Cambió su correo electrónico: debe verificarlo de nuevo antes de poder enviar.');
   }
@@ -1535,7 +1535,9 @@ function construirResumen() {
 // el botón "Sign in") y verificarCodigoOtp() acepta cualquiera de los dos formatos que
 // la persona pegue: el código de 6 dígitos (lo normal ahora) o, como respaldo silencioso,
 // el enlace completo (compatibilidad con la plantilla anterior mientras se actualiza).
-const OTP_REDIRECT_URL = 'https://ynbycowxugcjgmwmwguv.supabase.co/functions/v1/formulario-publico';
+// v149: antes apuntaba a la copia vieja del formulario en Supabase (se descargaba como archivo y
+// arrancaba en el paso 1). Si el cliente toca el botón del correo, ahora vuelve a ESTE formulario.
+const OTP_REDIRECT_URL = 'https://mateoram224-hub.github.io/solicitud-credito-rpr/';
 let otpEnfriamientoHasta = 0;
 
 async function enviarCodigoOtp() {
@@ -1728,6 +1730,192 @@ async function enviarSolicitud() {
     mostrarToast('No se pudo enviar la solicitud: ' + (e && e.message ? e.message : e), 7000);
   }
 }
+
+/* ---------------------- v149: respaldo automático contra recargas ----------------------
+   Problema real (2026-12-04): un cliente intentó dos veces y al "Enviar código" volvió a la
+   primera hoja. En el celular, al salir a la app de correo para leer el código, el navegador
+   puede descartar la pestaña y recargarla al volver; o el cliente toca el botón/enlace del
+   correo, que abría una página distinta. En ambos casos todo lo escrito (y el código pedido)
+   se perdía y arrancaba en el paso 1.
+   Ahora: todo se guarda solo en este celular mientras se llena (texto en localStorage; fotos
+   y firma en IndexedDB) y, si la página se recarga, se recupera el paso, los datos, las fotos,
+   la firma y el estado del código. Se borra al enviar la solicitud o a las 12 horas. */
+const RESPALDO_KEY = 'rpr_solicitud_progreso_v1';
+const RESPALDO_HORAS = 12;
+let respaldoListo = false, respaldoTimer = null;
+const TABLAS_RESPALDO = {
+  'tabla-finca-body': ['tipo','direccion','ciudad','valor','saldo_hipoteca','hipotecado_a'],
+  'tabla-vehiculos-body': ['clase','marca','modelo','placa','valor','pignorado_a','saldo'],
+  'tabla-ref-comercial-body': ['nombre','telefono','monto','antiguedad'],
+  'tabla-ref-personal-body': ['nombre','direccion','telefono','ciudad','tiempo_conocido'],
+  'tabla-ref-familiar-body': ['nombre','direccion','telefono','ciudad','parentesco','tiempo_conocido']
+};
+let otpCodigoEnviadoEn = 0;
+
+function idbAbrir() {
+  return new Promise((res, rej) => {
+    if (!window.indexedDB) return rej(new Error('sin indexedDB'));
+    const r = indexedDB.open('rpr_solicitud', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('archivos');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function idbPoner(clave, valor) {
+  try { const db = await idbAbrir(); await new Promise((res, rej) => { const tx = db.transaction('archivos', 'readwrite'); tx.objectStore('archivos').put(valor, clave); tx.oncomplete = res; tx.onerror = () => rej(tx.error); }); } catch (e) {}
+}
+async function idbLeer(clave) {
+  try { const db = await idbAbrir(); return await new Promise((res) => { const tx = db.transaction('archivos', 'readonly'); const g = tx.objectStore('archivos').get(clave); g.onsuccess = () => res(g.result || null); g.onerror = () => res(null); }); } catch (e) { return null; }
+}
+async function idbBorrarTodo() {
+  try { const db = await idbAbrir(); await new Promise((res) => { const tx = db.transaction('archivos', 'readwrite'); tx.objectStore('archivos').clear(); tx.oncomplete = res; tx.onerror = res; }); } catch (e) {}
+}
+
+function guardarRespaldo() {
+  if (!respaldoListo) return;
+  try {
+    const campos = {};
+    document.querySelectorAll('#form-solicitud input[id], #form-solicitud select[id], #form-solicitud textarea[id]').forEach(el => {
+      if (el.type === 'file' || el.id === 'f_otp_codigo' || el.closest('tbody')) return;
+      campos[el.id] = (el.type === 'checkbox') ? !!el.checked : el.value;
+    });
+    const radios = {};
+    document.querySelectorAll('#form-solicitud input[type="radio"]:checked').forEach(el => { radios[el.name] = el.value; });
+    const tablas = {};
+    Object.keys(TABLAS_RESPALDO).forEach(bodyId => {
+      tablas[bodyId] = Array.from(document.querySelectorAll('#' + bodyId + ' tr')).map(tr =>
+        TABLAS_RESPALDO[bodyId].map(c => { const i = tr.querySelector('.din-' + c); return i ? i.value : ''; }));
+    });
+    localStorage.setItem(RESPALDO_KEY, JSON.stringify({
+      guardadoEn: Date.now(), paso: pasoActual, campos, radios, tablas,
+      otp: { verificado: otpVerificado, correo: correoVerificadoComo, enviadoEn: otpCodigoEnviadoEn }
+    }));
+  } catch (e) { /* almacenamiento lleno o bloqueado: no interrumpe el formulario */ }
+}
+function programarRespaldo() { clearTimeout(respaldoTimer); respaldoTimer = setTimeout(guardarRespaldo, 400); }
+async function borrarRespaldo() {
+  try { localStorage.removeItem(RESPALDO_KEY); } catch (e) {}
+  await idbBorrarTodo();
+}
+
+// guardar al escribir, al cambiar de paso, y sobre todo justo antes de salir a la app de correo
+document.addEventListener('input', programarRespaldo, true);
+document.addEventListener('change', programarRespaldo, true);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') guardarRespaldo(); });
+window.addEventListener('pagehide', guardarRespaldo);
+
+const _mostrarPasoSinRespaldo = mostrarPaso;
+mostrarPaso = function (n) {
+  _mostrarPasoSinRespaldo(n);
+  if (n === 'exito') { respaldoListo = false; borrarRespaldo(); return; }
+  guardarRespaldo();
+};
+const _capturarFotoSinRespaldo = capturarFoto;
+capturarFoto = function (input, clave) {
+  _capturarFotoSinRespaldo(input, clave);
+  const f = input.files && input.files[0];
+  if (f) idbPoner('foto_' + clave, { blob: f, nombre: f.name, tipo: f.type, en: Date.now() });
+};
+// la firma se guarda al levantar el dedo (después de que initFirmaCanvas actualiza firmaDataUrl)
+['touchend', 'mouseup'].forEach(ev => window.addEventListener(ev, () => setTimeout(() => {
+  if (firmaDataUrl) idbPoner('firma', { dataUrl: firmaDataUrl, en: Date.now() });
+}, 50)));
+const _limpiarFirmaSinRespaldo = limpiarFirma;
+limpiarFirma = function () { _limpiarFirmaSinRespaldo(); idbPoner('firma', null); };
+const _enviarCodigoOtpSinRespaldo = enviarCodigoOtp;
+enviarCodigoOtp = async function () {
+  guardarRespaldo(); // por si la pestaña se descarta mientras el cliente abre el correo
+  await _enviarCodigoOtpSinRespaldo();
+  if (!document.getElementById('otp-paso-2').classList.contains('oculto')) { otpCodigoEnviadoEn = Date.now(); guardarRespaldo(); }
+};
+const _verificarCodigoOtpSinRespaldo = verificarCodigoOtp;
+verificarCodigoOtp = async function () { await _verificarCodigoOtpSinRespaldo(); guardarRespaldo(); };
+
+async function restaurarRespaldo() {
+  let r = null;
+  try { r = JSON.parse(localStorage.getItem(RESPALDO_KEY) || 'null'); } catch (e) {}
+  if (!r || !r.guardadoEn || (Date.now() - r.guardadoEn) > RESPALDO_HORAS * 3600 * 1000) { await borrarRespaldo(); return false; }
+
+  Object.entries(r.campos || {}).forEach(([id, v]) => {
+    const el = document.getElementById(id); if (!el) return;
+    if (el.type === 'checkbox') el.checked = !!v; else el.value = v;
+  });
+  Object.entries(r.radios || {}).forEach(([name, v]) => {
+    document.querySelectorAll('input[type="radio"][name="' + name + '"]').forEach(el => { el.checked = (el.value === v); });
+  });
+  Object.entries(r.tablas || {}).forEach(([bodyId, filas]) => {
+    const body = document.getElementById(bodyId); if (!body || !Array.isArray(filas)) return;
+    const campos = TABLAS_RESPALDO[bodyId];
+    body.innerHTML = '';
+    filas.forEach(vals => {
+      const tr = filaConCampos(campos);
+      campos.forEach((c, i) => { const inp = tr.querySelector('.din-' + c); if (inp) inp.value = vals[i] || ''; });
+      body.appendChild(tr);
+    });
+  });
+  try { actualizarVisibilidadConyuge(); actualizarVisibilidadLaboral(); calcularTotales(); actualizarVisibilidadIntl(); } catch (e) {}
+
+  // fotos y firma
+  for (const clave of Object.keys(archivos)) {
+    const g = await idbLeer('foto_' + clave);
+    if (g && g.blob) {
+      archivos[clave] = new File([g.blob], g.nombre || (clave + '.jpg'), { type: g.tipo || g.blob.type || 'image/jpeg' });
+      const sufijo = clave.replace('_', '-');
+      const img = document.getElementById('preview-' + sufijo);
+      if (img) { img.src = URL.createObjectURL(g.blob); img.style.display = 'block'; }
+      const box = document.getElementById('foto-box-' + sufijo); if (box) box.classList.add('ok');
+    }
+  }
+  const gf = await idbLeer('firma');
+  if (gf && gf.dataUrl) {
+    firmaDataUrl = gf.dataUrl;
+    const est = document.getElementById('firma-estado'); if (est) est.textContent = '✓ Firma registrada (recuperada). Si quiere, puede borrarla y firmar de nuevo.';
+  }
+
+  // paso al que se vuelve: si faltan fotos o firma, el paso 9 (no se puede enviar sin ellas)
+  let paso = parseInt(r.paso, 10) || 1;
+  const faltaAdjunto = !archivos.cedula_frente || !archivos.cedula_reverso || !archivos.selfie || !firmaDataUrl;
+  if (paso >= 10 && faltaAdjunto) paso = 9;
+  pasoActual = Math.min(Math.max(paso, 1), TOTAL_PASOS);
+
+  // estado del código de verificación
+  const otp = r.otp || {};
+  const correo = val('f_correo');
+  let sesionCorreo = null;
+  try { const { data } = await sb.auth.getSession(); sesionCorreo = data && data.session && data.session.user ? data.session.user.email : null; } catch (e) {}
+  if (otp.verificado && otp.correo === correo && sesionCorreo && sesionCorreo.toLowerCase() === correo.toLowerCase()) {
+    otpVerificado = true; correoVerificadoComo = correo;
+    document.getElementById('otp-paso-1').classList.add('oculto');
+    document.getElementById('otp-paso-2').classList.add('oculto');
+    document.getElementById('otp-ok').classList.remove('oculto');
+  } else if (otp.enviadoEn && (Date.now() - otp.enviadoEn) < 60 * 60 * 1000) {
+    // ya se le había enviado el código: mostrar directo la casilla para escribirlo (sin pedir otro)
+    otpCodigoEnviadoEn = otp.enviadoEn;
+    document.getElementById('otp-paso-1').classList.add('oculto');
+    document.getElementById('otp-paso-2').classList.remove('oculto');
+  }
+  if (pasoActual === 10) {
+    construirResumen();
+    document.getElementById('otp-correo-mostrado').textContent = correo || '—';
+    actualizarBotonEnvio();
+  }
+  _mostrarPasoSinRespaldo(pasoActual);
+  if (pasoActual > 1) {
+    mostrarToast(pasoActual === 10 && !otpVerificado && otpCodigoEnviadoEn
+      ? 'Recuperamos su solicitud. Escriba el código que le llegó al correo.'
+      : (paso === 9 && (r.paso >= 10)
+          ? 'Recuperamos su solicitud. Por favor revise las fotos y la firma del paso 9.'
+          : 'Recuperamos lo que había escrito. Puede continuar.'), 7000);
+  }
+  return true;
+}
+
+(async function iniciarRespaldo() {
+  try { await restaurarRespaldo(); } catch (e) { /* si algo falla, el formulario sigue normal */ }
+  respaldoListo = true;
+  guardarRespaldo();
+})();
+
 </script>
 </body>
 </html>

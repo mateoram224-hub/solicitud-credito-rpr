@@ -1004,11 +1004,28 @@ canvas#firma-canvas{
         <div class="contador-otp" id="otp-estado">Si el código no le funciona, use "Reenviar código" y escriba el nuevo.</div>
       </div>
       <div id="otp-ok" class="nota oculto">✓ Correo verificado correctamente.</div>
+      <!-- v164: modo asesor -- un asesor de Financiera RPR diligencia la solicitud por el
+           cliente cuando en ese momento no se puede verificar el correo del cliente. Se
+           entra con la MISMA clave del tablero; la solicitud queda marcada como
+           "diligenciada por asesor, correo NO verificado". -->
+      <div id="asesor-link" style="margin-top:10px;font-size:13px;">
+        <a href="#" onclick="mostrarModoAsesor();return false;" style="color:#888;">¿Es asesor de Financiera RPR y el cliente no puede verificar el correo ahora?</a>
+      </div>
+      <div id="asesor-paso" class="oculto" style="margin-top:10px;">
+        <p class="paso-sub" style="margin-bottom:8px;">Escriba la clave de acceso del tablero de Financiera RPR. La solicitud se enviará sin verificar el correo del cliente y quedará marcada como <strong>diligenciada por un asesor</strong>.</p>
+        <div class="campo">
+          <label>Clave del tablero</label>
+          <input type="password" id="f_asesor_clave" autocomplete="current-password" style="max-width:260px;">
+        </div>
+        <button type="button" class="btn-secundario btn-chico" id="btn-asesor-entrar" onclick="entrarModoAsesor()">Entrar como asesor</button>
+        <button type="button" class="btn-secundario btn-chico" onclick="cancelarModoAsesor()">Cancelar</button>
+      </div>
+      <div id="asesor-ok" class="nota oculto">✓ Modo asesor activo: puede enviar la solicitud sin verificar el correo del cliente.</div>
     </fieldset>
 
     <div class="check1">
       <input type="checkbox" id="f_declaro_veraz">
-      <label for="f_declaro_veraz">Declaro que toda la información registrada en esta solicitud es veraz y fue diligenciada por mí.</label>
+      <label for="f_declaro_veraz" id="lbl_declaro_veraz">Declaro que toda la información registrada en esta solicitud es veraz y fue diligenciada por mí.</label>
     </div>
   </div>
 
@@ -1638,7 +1655,43 @@ async function verificarCodigoOtp() {
 }
 function actualizarBotonEnvio() {
   const btn = document.getElementById('btn-enviar-solicitud');
-  btn.disabled = !otpVerificado;
+  btn.disabled = !(otpVerificado || modoAsesor);
+}
+
+/* ---------------------- v164: modo asesor ---------------------- */
+const RPR_AUTH_EMAIL = 'acceso@financierarpr.local';
+let modoAsesor = false;
+function mostrarModoAsesor() {
+  document.getElementById('asesor-link').classList.add('oculto');
+  document.getElementById('asesor-paso').classList.remove('oculto');
+  document.getElementById('f_asesor_clave').focus();
+}
+function cancelarModoAsesor() {
+  document.getElementById('asesor-paso').classList.add('oculto');
+  document.getElementById('asesor-link').classList.remove('oculto');
+  document.getElementById('f_asesor_clave').value = '';
+}
+async function entrarModoAsesor() {
+  const clave = document.getElementById('f_asesor_clave').value;
+  if (!clave) { mostrarToast('Escriba la clave del tablero.'); return; }
+  const btn = document.getElementById('btn-asesor-entrar');
+  btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Entrando...';
+  try {
+    const { error } = await sb.auth.signInWithPassword({ email: RPR_AUTH_EMAIL, password: clave });
+    if (error) throw error;
+    modoAsesor = true;
+    document.getElementById('f_asesor_clave').value = '';
+    document.getElementById('asesor-paso').classList.add('oculto');
+    document.getElementById('asesor-ok').classList.remove('oculto');
+    document.getElementById('otp-paso-1').classList.add('oculto');
+    document.getElementById('otp-paso-2').classList.add('oculto');
+    document.getElementById('lbl_declaro_veraz').textContent = 'Declaro, como asesor de Financiera RPR, que la información registrada en esta solicitud fue suministrada por el cliente y la diligencié con sus datos.';
+    actualizarBotonEnvio();
+  } catch (e) {
+    mostrarToast('Clave incorrecta: ' + (e && e.message ? e.message : e));
+  } finally {
+    btn.disabled = false; btn.textContent = 'Entrar como asesor';
+  }
 }
 document.addEventListener('change', (ev) => {
   if (ev.target && ev.target.id === 'f_declaro_veraz') { /* no bloquea el botón por sí solo; el OTP es el requisito principal */ }
@@ -1653,7 +1706,7 @@ async function calcularHash(objeto) {
 
 /* ---------------------- envío final ---------------------- */
 async function enviarSolicitud() {
-  if (!otpVerificado || correoVerificadoComo !== val('f_correo')) {
+  if (!modoAsesor && (!otpVerificado || correoVerificadoComo !== val('f_correo'))) {
     otpVerificado = false;
     mostrarToast('El correo cambió después de verificarlo. Vuelva a verificar su correo antes de enviar.');
     revisarVerificacionCorreo();
@@ -1668,6 +1721,7 @@ async function enviarSolicitud() {
   try {
     const datos = recopilarDatos();
     const metadatos = {
+      ...(modoAsesor ? { diligenciada_por: 'asesor', correo_sin_verificar: val('f_correo') } : {}),
       user_agent: navigator.userAgent,
       idioma: navigator.language,
       enviado_cliente_en: new Date().toISOString()
@@ -1714,12 +1768,14 @@ async function enviarSolicitud() {
       ruta_cedula_reverso: rutas.cedula_reverso,
       ruta_selfie: rutas.selfie,
       ruta_firma: rutaFirma,
-      correo_verificado: val('f_correo'),
+      correo_verificado: modoAsesor ? null : val('f_correo'),
       estado: 'recibida'
     };
 
     const { error: errInsert } = await sb.from('solicitudes_credito').insert(fila);
     if (errInsert) throw errInsert;
+    // v164: cerrar la sesión del asesor para que este equipo/celular no quede con acceso
+    if (modoAsesor) { try { await sb.auth.signOut(); } catch (e) {} modoAsesor = false; }
 
     pantalla.style.display = 'none';
     document.getElementById('radicado-final').textContent = SOLICITUD_ID.slice(0, 8).toUpperCase();
